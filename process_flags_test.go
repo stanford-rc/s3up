@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"testing"
+
+	"github.com/stanford-rc/s3up/internal/bytesize"
 )
 
 func TestProcessFlags(t *testing.T) {
@@ -70,8 +74,26 @@ func TestProcessFlags(t *testing.T) {
 
 	for _, tst := range tests {
 		opts, err := processFlags(
-			context.Background(), append(tst.optional, tst.required...))
+			context.Background(), append(tst.optional, tst.required...), io.Discard)
 
 		tst.expect(opts, err)
+	}
+}
+
+// TestCopyBufUsageDefault checks that the -copy-buf usage text, which flag
+// prints after a bad value, names the default s3up actually uses.
+func TestCopyBufUsageDefault(t *testing.T) {
+	var stderr strings.Builder
+	_, err := processFlags(context.Background(),
+		[]string{"-bucket", "b", "-copy-buf", "bogus", "x"}, &stderr)
+	if err == nil {
+		t.Fatal("expected an error for -copy-buf bogus")
+	}
+	want := "(default: " + bytesize.Size(DefaultCopyBufSize).String() + ")"
+	if want != "(default: 256KiB)" {
+		t.Fatalf("DefaultCopyBufSize prints as %q; update the help text if it changed", want)
+	}
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("usage does not name %s:\n%s", want, stderr.String())
 	}
 }

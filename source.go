@@ -21,6 +21,14 @@ type Source interface {
 	Next() (*SourceReader, error)
 }
 
+// hashingSource is implemented by Sources that can hash each part in the
+// same pass that buffers it.  hashWith arranges for every byte returned by
+// Next to have been written to hw, and reports whether it will; if it
+// returns false the caller must hash the SourceReaders itself.
+type hashingSource interface {
+	hashWith(hw *S3HashWriter) bool
+}
+
 // SourceReader extends io.SectionReader with a Close method compatible with
 // io.Closer.
 type SourceReader struct {
@@ -168,6 +176,12 @@ type tempfSource struct {
 	r        io.Reader
 	tempDir  string
 	partSize int64
+	hw       *S3HashWriter
+}
+
+func (p *tempfSource) hashWith(hw *S3HashWriter) bool {
+	p.hw = hw
+	return true
 }
 
 func (p *tempfSource) Next() (*SourceReader, error) {
@@ -182,6 +196,32 @@ func (p *tempfSource) Next() (*SourceReader, error) {
 	}
 
 	lr := io.LimitReader(p.r, p.partSize)
+
+	// with a hasher, read, hash and spool to the file in one pipelined
+	// pass instead of spooling and then reading the file back to hash it
+	if p.hw != nil {
+		size, err := p.hw.readFrom(lr, func(b []byte) error {
+			_, err := fh.Write(b)
+			return err
+		})
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		if size == 0 {
+			cleanup()
+			return nil, io.EOF
+		}
+		if _, err := fh.Seek(0, io.SeekStart); err != nil {
+			cleanup()
+			return nil, err
+		}
+		rc := &tempfBuffer{fh: fh}
+		return &SourceReader{
+			SectionReader: io.NewSectionReader(rc, 0, size),
+			closer:        rc.Close,
+		}, nil
+	}
 
 	chunk := copyBuf.Get(copyBufSize)
 	defer copyBuf.Put(chunk)
@@ -249,12 +289,39 @@ type memSource struct {
 	r        io.Reader
 	partSize int64
 	bp       BufferPool
+	hw       *S3HashWriter
+}
+
+func (p *memSource) hashWith(hw *S3HashWriter) bool {
+	p.hw = hw
+	return true
 }
 
 func (p *memSource) Next() (*SourceReader, error) {
 	// lr limits the number of bytes read from p.r so that we only read up
 	// to the maximum part size
 	lr := io.LimitReader(p.r, p.partSize)
+
+	// with a hasher, read, hash and copy into memory in one pipelined pass
+	if p.hw != nil {
+		buf := p.bp.Get(p.partSize)[0:0]
+		size, err := p.hw.readFrom(lr, func(b []byte) error {
+			buf = append(buf, b...)
+			return nil
+		})
+		if err != nil || size == 0 {
+			p.bp.Put(buf)
+			if err == nil {
+				err = io.EOF
+			}
+			return nil, err
+		}
+		rc := &memBuffer{bp: p.bp, b: buf, r: bytes.NewReader(buf)}
+		return &SourceReader{
+			SectionReader: io.NewSectionReader(rc, 0, size),
+			closer:        rc.Close,
+		}, nil
+	}
 
 	// chunk will be used to copy from lr in stages
 	chunk := copyBuf.Get(copyBufSize)

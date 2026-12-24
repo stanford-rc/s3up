@@ -286,7 +286,39 @@ func TestProcessGlobs(t *testing.T) {
 			}
 		}
 
-		ch, err := processGlobs(tst.globs, tst.bucket, tst.key, tst.recursive, false, true)
+		ch, err := processGlobs(tst.globs, tst.bucket, tst.key, tst.recursive, false, true, nil, nil)
 		tst.expect(tstDir, ch, err)
+	}
+}
+
+// TestProcessGlobsAbsoluteDirectory checks that walking a directory given as
+// an absolute path does not start every key with '/'.
+func TestProcessGlobsAbsoluteDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "d")
+	for _, name := range []string{"e", "sub/f"} {
+		fpath := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(fpath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fpath, []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rel := strings.TrimLeft(filepath.ToSlash(dir), "/")
+
+	for _, tc := range []struct {
+		key  string
+		want []string
+	}{
+		{"", []string{rel + "/e", rel + "/sub/f"}},
+		{"z/", []string{"z/" + rel + "/e", "z/" + rel + "/sub/f"}},
+	} {
+		ch, err := processGlobs([]string{dir}, "bucket", tc.key, true, false, true, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := test_globs_gather(ch)
+		test_globs_expect(t, dir, x, "bucket", tc.want)
+		test_globs_close(t, x)
 	}
 }

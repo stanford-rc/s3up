@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -57,11 +58,9 @@ func NewS3UploadParts(
 
 	ctx, cancel := context.WithCancelCause(ctx)
 
-	s3client := opts.s3.Get()
-	out, err := s3client.CreateMultipartUpload(ctx, create)
-	opts.s3.Put(s3client)
-
+	out, err := createUpload(ctx, create, opts)
 	if err != nil {
+		cancel(err)
 		return nil, err
 	}
 
@@ -69,6 +68,49 @@ func NewS3UploadParts(
 		log.Printf("started upload of multi-part object %s/%s using UploadId %s",
 			*create.Bucket, *create.Key, *out.UploadId)
 	}
+
+	return newS3UploadParts(ctx, cancel, hr, create, out, opts), nil
+}
+
+// adoptS3UploadParts carries on the multi-part upload adopt, which an
+// earlier attempt started with create and sent the first parts of.  Those
+// parts count as uploaded, with the ETags the server gave them, and the
+// next part is the one after them.
+func adoptS3UploadParts(
+	ctx context.Context,
+	hr *S3Hasher,
+	create *s3.CreateMultipartUploadInput,
+	adopt *AdoptedUpload,
+	opts *Options) *S3UploadParts {
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	out := &s3.CreateMultipartUploadOutput{
+		Bucket:   create.Bucket,
+		Key:      create.Key,
+		UploadId: aws.String(adopt.UploadID),
+	}
+	p := newS3UploadParts(ctx, cancel, hr, create, out, opts)
+	for i, etag := range adopt.ETags {
+		p.st.uploadPartOutputs[int32(i+1)] = &s3.UploadPartOutput{ETag: aws.String(etag)}
+	}
+	p.lastPartID = int32(len(adopt.ETags))
+
+	if opts.Verbose {
+		log.Printf("carrying on upload of multi-part object %s/%s using UploadId %s from part %d",
+			*create.Bucket, *create.Key, adopt.UploadID, p.lastPartID+1)
+	}
+	return p
+}
+
+// newS3UploadParts sets up the tracking of the upload out made, and starts
+// its part workers.
+func newS3UploadParts(
+	ctx context.Context,
+	cancel context.CancelCauseFunc,
+	hr *S3Hasher,
+	create *s3.CreateMultipartUploadInput,
+	out *s3.CreateMultipartUploadOutput,
+	opts *Options) *S3UploadParts {
 
 	p := &S3UploadParts{
 		st: &S3UploadState{
@@ -99,14 +141,12 @@ func NewS3UploadParts(
 			for {
 				select {
 				case q := <-p.ch:
-					// received queuedPart
-					select {
-					case q.ch <- p.uploadPart(q.part):
-						// return results of upload
-					case <-p.ctx.Done():
-						// aborted due to canceled context
-						return
-					}
+					// received queuedPart; always deliver the
+					// result (q.ch has room for it), because the
+					// caller waits on it to free a concurrency
+					// slot.  Selecting against p.ctx here would let
+					// a cancel drop the result at random.
+					q.ch <- p.uploadPart(q.part)
 				case <-p.ctx.Done():
 					// aborted due to canceled context
 					return
@@ -115,7 +155,79 @@ func NewS3UploadParts(
 		}()
 	}
 
-	return p, nil
+	return p
+}
+
+// createGrace is how long a CreateMultipartUpload already sent may run on
+// after a cancel, so that s3up learns the ID of any upload it made and can
+// abort it.  It is a variable for tests.
+var createGrace = 10 * time.Second
+
+// createUpload sends a CreateMultipartUpload on a context the caller's
+// cancel does not reach.  A cancel that cut the request off could leave an
+// upload the server had made but whose ID s3up never heard, so could never
+// abort.  Instead a cancel waits up to createGrace for the answer, and an
+// upload made in the meantime is aborted at once.  Either way a canceled
+// ctx gives its cause as the error.
+func createUpload(ctx context.Context, create *s3.CreateMultipartUploadInput, opts *Options) (*s3.CreateMultipartUploadOutput, error) {
+	reqCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+
+	type result struct {
+		out *s3.CreateMultipartUploadOutput
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		s3client := opts.s3.Get()
+		out, err := s3client.CreateMultipartUpload(reqCtx, create)
+		opts.s3.Put(s3client)
+		ch <- result{out, err}
+	}()
+
+	var res result
+	select {
+	case res = <-ch:
+	case <-ctx.Done():
+		select {
+		case res = <-ch:
+		case <-time.After(createGrace):
+			stop()
+			<-ch
+			log.Printf("canceled while starting a multi-part upload of %s/%s, which got no answer within %s; "+
+				"if the server made the upload, s3up cannot abort it, and it stays until the server expires it",
+				*create.Bucket, *create.Key, createGrace)
+			return nil, context.Cause(ctx)
+		}
+	}
+
+	if ctx.Err() == nil {
+		return res.out, res.err
+	}
+	if res.err == nil && res.out.UploadId != nil {
+		abortCtx := context.Background()
+		if opts.AbortUploadTimeout > 0 {
+			var cancel context.CancelFunc
+			abortCtx, cancel = context.WithTimeout(abortCtx, opts.AbortUploadTimeout)
+			defer cancel()
+		}
+		if opts.Verbose {
+			log.Printf("aborting multi-part upload of %s/%s using UploadId %s, started as s3up was canceled",
+				*create.Bucket, *create.Key, *res.out.UploadId)
+		}
+		s3client := opts.s3.Get()
+		_, err := s3client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			Bucket:   create.Bucket,
+			Key:      create.Key,
+			UploadId: res.out.UploadId,
+		})
+		opts.s3.Put(s3client)
+		if err != nil {
+			log.Printf("could not abort multi-part upload of %s/%s using UploadId %s: %v",
+				*create.Bucket, *create.Key, *res.out.UploadId, err)
+		}
+	}
+	return nil, context.Cause(ctx)
 }
 
 var ErrMaxPartID = errors.New("partID limit reached")

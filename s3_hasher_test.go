@@ -16,6 +16,7 @@ func TestS3Hasher(t *testing.T) {
 		ChecksumAlgorithmCRC32C,
 		ChecksumAlgorithmSHA1,
 		ChecksumAlgorithmSHA256,
+		ChecksumAlgorithmCRC64NVME,
 	}
 
 	for i, algo := range testAlgos {

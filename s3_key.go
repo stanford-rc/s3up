@@ -12,10 +12,35 @@ var MAX_KEY_BYTES = 1024
 
 // S3Key checks key to ensure it is composed of valid UTF-8 bytes without
 // control characters.  If encode is set to true then any invalid UTF-8 bytes
-// or any control characters will be percent-encoded.  If encode is set to
-// false and either invalid UTF-8 bytes or control characters are present then
-// the original key and an error will be returned.
+// or any control characters will be percent-encoded, and so will every
+// literal '%', as %25, so that url.PathUnescape gives back key exactly.  If
+// encode is set to false and either invalid UTF-8 bytes or control characters
+// are present then the original key and an error will be returned.
 func S3Key(key string, encode bool) (string, error) {
+	xk, err := encodeKey(key, encode)
+	if err != nil {
+		return key, err
+	}
+
+	// check for valid key length
+	if len(xk) > MAX_KEY_BYTES {
+		if xk != key {
+			return key, fmt.Errorf(
+				"encoded key is %d bytes which exceeds the maximum of %d: %s",
+				len(xk), MAX_KEY_BYTES, xk)
+		} else {
+			return key, fmt.Errorf(
+				"key is %d bytes which exceeds the maximum of %d: %s",
+				len(xk), MAX_KEY_BYTES, xk)
+		}
+	}
+
+	return xk, nil
+}
+
+// encodeKey is S3Key without the length limit, for a label that names
+// something but is never sent as an object key, such as a pack member's.
+func encodeKey(key string, encode bool) (string, error) {
 	if !encode && !utf8.ValidString(key) {
 		return key, fmt.Errorf(
 			"key is not valid UTF-8 and percent-encoding was not requested: %s", key)
@@ -34,7 +59,11 @@ func S3Key(key string, encode bool) (string, error) {
 		// byte
 		r, w := utf8.DecodeRune(p)
 		if r != utf8.RuneError && w != 0 && !unicode.IsControl(r) {
-			x = utf8.AppendRune(x, r)
+			if r == '%' && encode {
+				x = append(x, "%25"...)
+			} else {
+				x = utf8.AppendRune(x, r)
+			}
 			p = p[w:]
 			continue
 		}
@@ -55,7 +84,11 @@ func S3Key(key string, encode bool) (string, error) {
 				x = append(x, []byte(pct)...)
 
 				// add the valid rune we found
-				x = utf8.AppendRune(x, r)
+				if r == '%' && encode {
+					x = append(x, "%25"...)
+				} else {
+					x = utf8.AppendRune(x, r)
+				}
 
 				// advance p to the next byte after the rune
 				p = p[i+w:]
@@ -82,19 +115,6 @@ func S3Key(key string, encode bool) (string, error) {
 		return key, fmt.Errorf(
 			"key contained control characters and percent-encoding was not requested: %s",
 			string(x))
-	}
-
-	// check for valid key length
-	if len(x) > MAX_KEY_BYTES {
-		if xk != key {
-			return key, fmt.Errorf(
-				"encoded key is %d bytes which exceeds the maximum of %d: %s",
-				len(x), MAX_KEY_BYTES, xk)
-		} else {
-			return key, fmt.Errorf(
-				"key is %d bytes which exceeds the maximum of %d: %s",
-				len(x), MAX_KEY_BYTES, xk)
-		}
 	}
 
 	return xk, nil

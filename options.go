@@ -2,6 +2,9 @@ package main
 
 import (
 	"time"
+
+	"github.com/stanford-rc/s3up/internal/s3client"
+	"github.com/stanford-rc/s3up/internal/s3src"
 )
 
 // Minimum allowed size of a part in bytes
@@ -18,6 +21,19 @@ const DefaultCopyBufSize int64 = 256 * 1024
 
 // Default limit on the number of parts in a multi-part upload
 const DefaultMaxPartID int32 = 1e4
+
+// Default target size of a pack mode volume
+const DefaultVolumeSize int64 = 50 * 1024 * 1024 * 1024
+
+// Default number of attempts per s3 request, counting the first try.  The
+// AWS SDK's own default is 3, which rides out two refusals.  s3up allows a
+// couple more because a server that limits concurrent requests refuses at
+// dispatch, before the body is sent, so an extra attempt is cheap even at
+// a 5GiB part size.
+const DefaultMaxAttempts int = 5
+
+// Default ceiling on the retry backoff, which is also the AWS SDK default.
+const DefaultMaxBackoff time.Duration = 20 * time.Second
 
 // Options captures command line flags to configure the upload process
 type Options struct {
@@ -62,6 +78,16 @@ type Options struct {
 	// call to complete, if set to the zero value then no timeout will be
 	// triggered
 	AbortUploadTimeout time.Duration
+
+	// The number of times a single s3 request is attempted before it is
+	// treated as failed, counting the first try.  A server that limits
+	// concurrent requests answers Status 503 (Service Unavailable) once
+	// its budget is spent, and riding those out is what this is for.
+	MaxAttempts int
+
+	// The longest the retry backoff is allowed to grow between attempts.
+	// This comes out of the same wall clock as UploadPartTimeout.
+	MaxBackoff time.Duration
 
 	// Optionally specify that subdirectories should be walked to find
 	// files to upload.
@@ -117,6 +143,114 @@ type Options struct {
 	// paths, etc. that were uploaded.
 	Manifest manifestType
 
+	// Pack mode: read NUL-separated paths from standard input and upload
+	// them as tar volumes under RunPrefix, with a run manifest
+	Pack bool
+
+	// Extract mode: restore one member of a pack run by its offset
+	Extract bool
+
+	// Pack and extract: the run's key prefix, ending in '/'
+	RunPrefix string
+
+	// Pack: the largest volume to write, unless a single member is larger
+	VolumeSize int64
+
+	// Pack: the format of standard input, currently only "nul"
+	InputFormat string
+
+	// Pack: optional JSON lines file of deletions to record
+	Tombstones string
+
+	// Pack: exit 0 when the run completes but skipped inputs it could
+	// not read, for a caller that will patch the run afterwards
+	SkippedOK bool
+
+	// Pack: the prefix of the run this run patches, ending in '/'.  The
+	// run prefix must then be that prefix's <base>.patch-N/ sibling.
+	Patches string
+
+	// Pack: the SHA-256 of the base run's manifest, read at the start of
+	// a patch run and recorded in its run record
+	patchBaseSHA256 string
+
+	// patchKeys are the member keys of the base run a patch belongs to
+	// and of its earlier patches, with the names they are for, which the
+	// patch must not give to another name
+	patchKeys map[string]string
+
+	// Pack: carry on an earlier attempt at the same run, keeping the
+	// volumes it finished, rather than refusing an occupied run prefix
+	Resume bool
+
+	// Pack: names the run in its manifest and in each volume's journal
+	// record, so that -resume can tell an earlier attempt at this run
+	// from another run that used the same prefix
+	RunID string
+
+	// Pack: a local directory where each volume's record is written just
+	// before the volume is made visible, and where -resume reads them
+	Journal string
+
+	// Pack: read the inputs from S3 rather than the local file system,
+	// either by listing Source, an s3://bucket/prefix/ URL, or, with
+	// InputFormat s3url or s3url-lines, from a list of s3:// URLs on
+	// standard input.  SourceProfile names the AWS profile to read with,
+	// -profile by default, and SourceDisablePathStyle is -disable-path-
+	// style for the source.
+	Source                 string
+	SourceProfile          string
+	SourceDisablePathStyle bool
+
+	// PreserveSourceTags keeps the tags of objects read from S3.
+	PreserveSourceTags bool
+
+	// Since is the prefix of the earlier run a pack run starts from, or
+	// for local files also one above several runs.  MaxBytes, if not 0,
+	// is the most bytes of new and changed objects a run that lists a
+	// -source takes.
+	Since    string
+	MaxBytes int64
+
+	// srcLoc is Source parsed, srcFilter what -include, -exclude and the
+	// size and time limits ask for, and src the source's client pool,
+	// with srcEndpoint saying where it reaches, for the log
+	srcLoc      s3src.Location
+	srcFilter   *s3src.Filter
+	src         *s3client.Pool
+	srcEndpoint string
+
+	// objects opens source objects through src
+	objects *objectSource
+
+	// Extract: the member key to restore, or "-" to restore those a list
+	// on standard input names.  Without it, every member, or those
+	// srcFilter takes, are restored under Output.
+	Member string
+
+	// Extract: the path to restore the member to, or "-" to write the
+	// member to standard output; the directory to restore many under
+	Output string
+
+	// Extract: what to take from a run made with -since, restoreSource or
+	// restoreRun; see restore_since.go
+	Restore string
+
+	// Extract, restoring many members: Strip is the leading path to
+	// leave off, DryRun lists what would be done, and Overwrite replaces
+	// existing files that differ
+	Strip     string
+	DryRun    bool
+	Overwrite bool
+
+	// Extract: read the member and check it against the manifest's
+	// SHA-256 without writing it anywhere
+	VerifyOnly bool
+
+	// Extract: read the member from a local copy of its volume instead
+	// of from the bucket
+	VolumeFile string
+
 	// Required S3 Bucket identifier
 	bucket string
 
@@ -129,11 +263,36 @@ type Options struct {
 	// processGlobs
 	globs []string
 
+	// producer is the command given after "--", whose standard output is
+	// uploaded in place of standard input, and whose exit status decides
+	// whether the object is created
+	producer []string
+
 	// s3 manages whether or not a single s3.Client is shared across all
 	// goroutines
-	s3 *S3ClientPool
+	s3 *s3client.Pool
 
 	// partBuf manages the in-memory PartSize buffer pool, if one was set
 	// up per the UseMemoryBuffers options
 	partBuf BufferPool
+}
+
+// urlInput reports whether standard input is a list of s3:// URLs.
+func (o *Options) urlInput() bool {
+	return o.InputFormat == "s3url" || o.InputFormat == "s3url-lines"
+}
+
+// fromS3 reports whether the inputs are read from S3.
+func (o *Options) fromS3() bool { return o.Source != "" || o.urlInput() }
+
+// sourceName is what a run record says the inputs were read from: the
+// -source URL, the input format of a list of URLs, or "" for local paths.
+func (o *Options) sourceName() string {
+	if o.Source != "" {
+		return o.Source
+	}
+	if o.urlInput() {
+		return "s3url"
+	}
+	return ""
 }

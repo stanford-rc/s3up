@@ -10,15 +10,24 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 var ErrMultiUploadKey = errors.New(
 	"to upload multiple files, specify a blank -key or a -key ending in slash ('/')")
 
 // processGlobs processes Options.globs, returning each source file via the
-// returned channel.
-func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encodeKey bool) (chan *uploadObject, error) {
+// returned channel.  If globs is empty then stdin is returned as the single
+// source.  Each glob, path, or key that cannot be processed is logged and
+// counted in failed, which may be nil.
+func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encodeKey bool, stdin io.Reader, failed *atomic.Int64) (chan *uploadObject, error) {
 	ch := make(chan *uploadObject)
+
+	fail := func() {
+		if failed != nil {
+			failed.Add(1)
+		}
+	}
 
 	// if globs is empty then assume we want to read from standard input
 	if len(globs) == 0 {
@@ -32,11 +41,13 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 				"uploading from standard input requires a -key name, not a prefix: %s", Key)
 		}
 
+		original := Key
 		if k, err := S3Key(Key, encodeKey); err != nil {
 			return nil, err
 		} else {
 			Key = k
 		}
+		meta := encodedKeyMeta(original, Key)
 
 		if verbose {
 			log.Printf("reading from standard input")
@@ -48,11 +59,21 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 			ch <- &uploadObject{
 				bucket: Bucket,
 				key:    Key,
-				rc:     io.NopCloser(os.Stdin),
+				rc:     io.NopCloser(stdin),
+				meta:   meta,
 			}
 		}(ch)
 
 		return ch, nil
+	}
+
+	// a non-prefix key names exactly one object, so the globs must name
+	// exactly one regular file; check before anything is uploaded
+	if Key != "" && !strings.HasSuffix(Key, "/") {
+		if err := checkSingleSource(globs); err != nil {
+			close(ch)
+			return nil, err
+		}
 	}
 
 	// otherwise iterate over globs and process each entry as a filepath
@@ -72,12 +93,14 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 			matches, err := filepath.Glob(pattern)
 			if err != nil {
 				log.Printf("error processing glob: %s: %s", pattern, err)
+				fail()
 				continue
 			}
 
 			// if no matches were found log an error and continue
 			if len(matches) == 0 {
 				log.Printf("no matches for glob: %s", pattern)
+				fail()
 				continue
 			}
 
@@ -88,8 +111,9 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 				// encounter more than one upload,  to prevent
 				// uploading multiple sources to the same
 				// target.
-				if nqueued > 1 && Key != "" && !strings.HasSuffix(Key, "/") {
+				if nqueued >= 1 && Key != "" && !strings.HasSuffix(Key, "/") {
 					log.Println(ErrMultiUploadKey)
+					fail()
 					return
 				}
 
@@ -99,6 +123,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 				fi, err := os.Stat(match)
 				if err != nil {
 					log.Printf("cannot stat path: %s: %s", match, err)
+					fail()
 					continue
 				}
 
@@ -108,6 +133,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 					fh, err := os.Open(match)
 					if err != nil {
 						log.Printf("cannot open path: %s: %s", match, err)
+						fail()
 						continue
 					}
 
@@ -121,8 +147,11 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 
 					nqueued += 1
 
+					original := currentKey
 					if k, err := S3Key(currentKey, encodeKey); err != nil {
 						log.Printf("cannot process path %s: %s", match, err)
+						fh.Close()
+						fail()
 						continue
 					} else {
 						currentKey = k
@@ -132,6 +161,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 						bucket: Bucket,
 						key:    currentKey,
 						rc:     fh,
+						meta:   encodedKeyMeta(original, currentKey),
 					}
 				} else if fi.Mode().IsDir() {
 					// directories specified in the globs
@@ -170,6 +200,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 						fh, err := os.Open(name)
 						if err != nil {
 							log.Printf("cannot open path: %s: %s", name, err)
+							fail()
 							return nil
 						}
 
@@ -182,6 +213,8 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 							if err != nil {
 								log.Printf("error processing currentKey: %s, %s: %s",
 									match, name, err)
+								fh.Close()
+								fail()
 								return nil
 							}
 						}
@@ -189,8 +222,11 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 							return err
 						}
 
-						// prepend specified Key prefix to currentKey
-						currentKey = path.Join(Key, filepath.ToSlash(currentKey))
+						// prepend specified Key prefix to currentKey; a
+						// directory given as an absolute path would
+						// otherwise start every key with '/', so drop it,
+						// as pack mode does
+						currentKey = path.Join(Key, strings.TrimLeft(filepath.ToSlash(currentKey), "/"))
 
 						// prior to submission increment nqueued and confirm
 						// that Key was either blank or was a prefix if
@@ -198,10 +234,13 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 						nqueued += 1
 
 						if nqueued > 1 && Key != "" && !strings.HasSuffix(Key, "/") {
+							fh.Close()
 							return ErrMultiUploadKey
 						}
 
+						original := currentKey
 						if k, err := S3Key(currentKey, encodeKey); err != nil {
+							fh.Close()
 							return err
 						} else {
 							currentKey = k
@@ -212,6 +251,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 							bucket: Bucket,
 							key:    currentKey,
 							rc:     fh,
+							meta:   encodedKeyMeta(original, currentKey),
 						}
 
 						return nil
@@ -219,6 +259,7 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 
 					// log any errors encountered walking the directory
 					if err != nil {
+						fail()
 						if errors.Is(err, ErrMultiUploadKey) {
 							log.Println(err)
 							return
@@ -232,4 +273,33 @@ func processGlobs(globs []string, Bucket, Key string, recursive, verbose, encode
 	}(ch, globs)
 
 	return ch, nil
+}
+
+// checkSingleSource returns an error unless globs, taken together, match
+// exactly one path and that path is a regular file.
+func checkSingleSource(globs []string) error {
+	var matched []string
+	for _, pattern := range globs {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return fmt.Errorf("error processing glob: %s: %w", pattern, err)
+		}
+		matched = append(matched, matches...)
+	}
+
+	switch len(matched) {
+	case 0:
+		return fmt.Errorf("no matches for globs: %s", strings.Join(globs, " "))
+	case 1:
+		fi, err := os.Stat(matched[0])
+		if err != nil {
+			return fmt.Errorf("cannot stat path: %s: %w", matched[0], err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrMultiUploadKey, matched[0])
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: %d paths matched", ErrMultiUploadKey, len(matched))
+	}
 }

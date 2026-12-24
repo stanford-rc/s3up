@@ -35,15 +35,6 @@ func NewS3Hasher(algo *ChecksumAlgorithm, partSize int64) *S3Hasher {
 	}
 }
 
-// write adds b to the hash signatures for the S3Hasher
-func (hr *S3Hasher) write(b []byte) (int, error) {
-	hr.full_algo.Write(b)
-	hr.algo_parts.Write(b)
-	hr.full_md5.Write(b)
-	hr.md5_parts.Write(b)
-	return len(b), nil
-}
-
 // SetPutObjectChecksums sets the ContentMD5 and Checksum<algo> fields on an
 // s3.PutObjectInput using the full body checksums
 func (hr *S3Hasher) SetPutObjectChecksums(obj *s3.PutObjectInput) {
@@ -54,6 +45,8 @@ func (hr *S3Hasher) SetPutObjectChecksums(obj *s3.PutObjectInput) {
 	switch hr.ChecksumAlgorithm() {
 	case ChecksumAlgorithmSHA256:
 		obj.ChecksumSHA256 = &algoSum
+	case ChecksumAlgorithmCRC64NVME:
+		obj.ChecksumCRC64NVME = &algoSum
 	case ChecksumAlgorithmSHA1:
 		obj.ChecksumSHA1 = &algoSum
 	case ChecksumAlgorithmCRC32C:
@@ -73,12 +66,50 @@ func (hr *S3Hasher) SetUploadPartChecksums(partID int32, part *s3.UploadPartInpu
 	switch hr.ChecksumAlgorithm() {
 	case ChecksumAlgorithmSHA256:
 		part.ChecksumSHA256 = &algoSum
+	case ChecksumAlgorithmCRC64NVME:
+		part.ChecksumCRC64NVME = &algoSum
 	case ChecksumAlgorithmSHA1:
 		part.ChecksumSHA1 = &algoSum
 	case ChecksumAlgorithmCRC32C:
 		part.ChecksumCRC32C = &algoSum
 	case ChecksumAlgorithmCRC32:
 		part.ChecksumCRC32 = &algoSum
+	}
+}
+
+// SetCompleteUploadChecksums declares the checksum type on an
+// s3.CompleteMultipartUploadInput and, for a full-object algorithm, the
+// checksum of the whole object.
+//
+// A composite algorithm needs neither: the server derives the object's
+// checksum from the part checksums it was given.  A full-object algorithm
+// has no such derivation, so the value has to be stated, and it is the
+// full-body hash rather than the SumOfSums.
+func (hr *S3Hasher) SetCompleteUploadChecksums(in *s3.CompleteMultipartUploadInput) {
+	algo := hr.ChecksumAlgorithm()
+
+	if !algo.FullObject() {
+		// COMPOSITE is the server's default, so declaring it would add
+		// a header to every multipart upload for no gain.  s3up stayed
+		// pinned to an old SDK for years over headers that unexpectedly
+		// appeared on the wire; this one stays off.
+		return
+	}
+
+	in.ChecksumType = algo.ChecksumType()
+
+	algoSum := hr.Sum().Base64()
+	switch algo {
+	case ChecksumAlgorithmCRC64NVME:
+		in.ChecksumCRC64NVME = &algoSum
+	case ChecksumAlgorithmSHA256:
+		in.ChecksumSHA256 = &algoSum
+	case ChecksumAlgorithmSHA1:
+		in.ChecksumSHA1 = &algoSum
+	case ChecksumAlgorithmCRC32C:
+		in.ChecksumCRC32C = &algoSum
+	case ChecksumAlgorithmCRC32:
+		in.ChecksumCRC32 = &algoSum
 	}
 }
 
@@ -89,6 +120,8 @@ func (hr *S3Hasher) SetCompletedPartChecksum(partID int32, completed *types.Comp
 	switch hr.ChecksumAlgorithm() {
 	case ChecksumAlgorithmSHA256:
 		completed.ChecksumSHA256 = &algoSum
+	case ChecksumAlgorithmCRC64NVME:
+		completed.ChecksumCRC64NVME = &algoSum
 	case ChecksumAlgorithmSHA1:
 		completed.ChecksumSHA1 = &algoSum
 	case ChecksumAlgorithmCRC32C:
@@ -178,6 +211,12 @@ func NewS3HashWriter(algo *ChecksumAlgorithm, partSize int64) *S3HashWriter {
 
 func (w *S3HashWriter) Write(b []byte) (int, error) {
 	return w.write(b)
+}
+
+// ReadFrom hashes r to EOF, reading ahead while earlier blocks are hashed.
+// It implements io.ReaderFrom, so io.Copy and io.CopyBuffer use it.
+func (w *S3HashWriter) ReadFrom(r io.Reader) (int64, error) {
+	return w.readFrom(r)
 }
 
 // S3HashReader can be used to read from an underlying io.Reader and to compute

@@ -63,7 +63,12 @@ func NewObjectReporting(st *S3UploadState) (*ObjectReporting, error) {
 			return nil, err
 		}
 
-		if st.hr.Count() == 1 {
+		// The value the server should report for the object: the
+		// checksum of the data itself for a single part or a
+		// full-object algorithm such as CRC64NVME, and otherwise the
+		// checksum of the part checksums.  verifyUpload compares the
+		// same value, so the report shows what was checked.
+		if st.hr.Count() == 1 || st.hr.ChecksumAlgorithm().FullObject() {
 			objChecksums = AWSObjectChecksums(
 				st.hr.ChecksumAlgorithm(), st.hr.Sum())
 		} else {
@@ -142,11 +147,12 @@ func NewObjectChecksum(sum HashSum) *ObjectChecksum {
 
 // ObjectChecksums represents one or more nested ObjectChecksum.
 type ObjectChecksums struct {
-	ChecksumMD5    *ObjectChecksum `json:"ChecksumMD5,omitempty"`
-	ChecksumCRC32  *ObjectChecksum `json:"ChecksumCRC32,omitempty"`
-	ChecksumCRC32C *ObjectChecksum `json:"ChecksumCRC32C,omitempty"`
-	ChecksumSHA1   *ObjectChecksum `json:"ChecksumSHA1,omitempty"`
-	ChecksumSHA256 *ObjectChecksum `json:"ChecksumSHA256,omitempty"`
+	ChecksumMD5       *ObjectChecksum `json:"ChecksumMD5,omitempty"`
+	ChecksumCRC32     *ObjectChecksum `json:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    *ObjectChecksum `json:"ChecksumCRC32C,omitempty"`
+	ChecksumSHA1      *ObjectChecksum `json:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    *ObjectChecksum `json:"ChecksumSHA256,omitempty"`
+	ChecksumCRC64NVME *ObjectChecksum `json:"ChecksumCRC64NVME,omitempty"`
 }
 
 // AWSObjectChecksums returns an ObjectChecksums for a specified algorithm and
@@ -163,6 +169,8 @@ func AWSObjectChecksums(algo *ChecksumAlgorithm, sum HashSum) *ObjectChecksums {
 		p.ChecksumSHA1 = NewObjectChecksum(sum)
 	case ChecksumAlgorithmSHA256:
 		p.ChecksumSHA256 = NewObjectChecksum(sum)
+	case ChecksumAlgorithmCRC64NVME:
+		p.ChecksumCRC64NVME = NewObjectChecksum(sum)
 	}
 
 	return p
@@ -179,34 +187,43 @@ func NewObjectChecksums(t interface{}) (*ObjectChecksums, error) {
 	if t == nil {
 		return nil, nil
 	} else if hr, ok := t.(*S3Hasher); ok {
+		if hr == nil {
+			return nil, nil
+		}
 		algo = hr.ChecksumAlgorithm()
 		sum = hr.Sum()
 		md5sum = hr.MD5Sum()
 	} else if x, ok := t.(*types.Checksum); ok {
-		var b64 HashSumBase64
-		p := &b64
-
-		if x.ChecksumCRC32 != nil {
-			algo = ChecksumAlgorithmCRC32
-			err = p.UnmarshalText([]byte(*x.ChecksumCRC32))
-		} else if x.ChecksumCRC32C != nil {
-			algo = ChecksumAlgorithmCRC32C
-			err = p.UnmarshalText([]byte(*x.ChecksumCRC32C))
-		} else if x.ChecksumSHA1 != nil {
-			algo = ChecksumAlgorithmSHA1
-			err = p.UnmarshalText([]byte(*x.ChecksumSHA1))
-		} else if x.ChecksumSHA256 != nil {
-			algo = ChecksumAlgorithmSHA256
-			err = p.UnmarshalText([]byte(*x.ChecksumSHA256))
-		} else {
-			err = fmt.Errorf("unknown types.Checksum: %#v", x)
+		// GetObjectAttributesOutput.Checksum is nil whenever the
+		// server reported no checksum, and a nil *types.Checksum in
+		// an interface is not == nil, so the check above lets it
+		// through.  verify.go treats a missing checksum as a warning
+		// rather than a failure, and reporting must survive the same
+		// case: by this point the object is already stored.
+		if x == nil {
+			return nil, nil
 		}
 
-		if err != nil {
-			err = fmt.Errorf("error decoding %#v: %w", x, err)
-			return nil, err
+		var v string
+		if x.ChecksumCRC32 != nil {
+			algo, v = ChecksumAlgorithmCRC32, *x.ChecksumCRC32
+		} else if x.ChecksumCRC32C != nil {
+			algo, v = ChecksumAlgorithmCRC32C, *x.ChecksumCRC32C
+		} else if x.ChecksumSHA1 != nil {
+			algo, v = ChecksumAlgorithmSHA1, *x.ChecksumSHA1
+		} else if x.ChecksumSHA256 != nil {
+			algo, v = ChecksumAlgorithmSHA256, *x.ChecksumSHA256
+		} else if x.ChecksumCRC64NVME != nil {
+			algo, v = ChecksumAlgorithmCRC64NVME, *x.ChecksumCRC64NVME
 		} else {
-			sum = p.HashSum
+			// an element carrying no algorithm is the absence of a
+			// checksum too, not a malformed one
+			return nil, nil
+		}
+
+		sum, err = decodeChecksum(v)
+		if err != nil {
+			return nil, fmt.Errorf("error decoding %#v: %w", x, err)
 		}
 	} else {
 		err := fmt.Errorf("unhandled type passed to NewObjectChecksums: %t", t)
@@ -227,6 +244,8 @@ func NewObjectChecksums(t interface{}) (*ObjectChecksums, error) {
 		p.ChecksumSHA1 = NewObjectChecksum(sum)
 	case ChecksumAlgorithmSHA256:
 		p.ChecksumSHA256 = NewObjectChecksum(sum)
+	case ChecksumAlgorithmCRC64NVME:
+		p.ChecksumCRC64NVME = NewObjectChecksum(sum)
 	}
 
 	return p, nil
@@ -293,18 +312,19 @@ func NewObjectParts(hr *S3Hasher, parts []types.ObjectPart) []*ObjectPart {
 	var op []*ObjectPart
 
 	checksumObject := func(s *string) *ObjectChecksum {
-		var sum HashSumBase64
-
 		if s == nil {
 			return nil
 		}
 
-		err := (&sum).UnmarshalText([]byte(*s))
+		// verifyUpload has already rejected undecodable checksums
+		// for completed uploads, so a failure here is reported as an
+		// absent value rather than a panic
+		sum, err := decodeChecksum(*s)
 		if err != nil {
-			panic(fmt.Sprintf("invalid base64 checksum returned by AWS! %s: %s", *s, err))
+			return nil
 		}
 
-		return NewObjectChecksum(sum.HashSum)
+		return NewObjectChecksum(sum)
 	}
 
 	for _, p := range parts {
@@ -315,13 +335,14 @@ func NewObjectParts(hr *S3Hasher, parts []types.ObjectPart) []*ObjectPart {
 		md5sum := hr.MD5SumPart(*p.PartNumber)
 
 		op = append(op, &ObjectPart{
-			PartNumber:     p.PartNumber,
-			Size:           p.Size,
-			ChecksumCRC32:  checksumObject(p.ChecksumCRC32),
-			ChecksumCRC32C: checksumObject(p.ChecksumCRC32C),
-			ChecksumSHA1:   checksumObject(p.ChecksumSHA1),
-			ChecksumSHA256: checksumObject(p.ChecksumSHA256),
-			ChecksumMD5:    NewObjectChecksum(md5sum),
+			PartNumber:        p.PartNumber,
+			Size:              p.Size,
+			ChecksumCRC32:     checksumObject(p.ChecksumCRC32),
+			ChecksumCRC32C:    checksumObject(p.ChecksumCRC32C),
+			ChecksumSHA1:      checksumObject(p.ChecksumSHA1),
+			ChecksumSHA256:    checksumObject(p.ChecksumSHA256),
+			ChecksumCRC64NVME: checksumObject(p.ChecksumCRC64NVME),
+			ChecksumMD5:       NewObjectChecksum(md5sum),
 		})
 	}
 
@@ -329,13 +350,14 @@ func NewObjectParts(hr *S3Hasher, parts []types.ObjectPart) []*ObjectPart {
 }
 
 type ObjectPart struct {
-	PartNumber     *int32
-	Size           *int64
-	ChecksumCRC32  *ObjectChecksum `json:",omitempty"`
-	ChecksumCRC32C *ObjectChecksum `json:",omitempty"`
-	ChecksumSHA1   *ObjectChecksum `json:",omitempty"`
-	ChecksumSHA256 *ObjectChecksum `json:",omitempty"`
-	ChecksumMD5    *ObjectChecksum `json:",omitempty"`
+	PartNumber        *int32
+	Size              *int64
+	ChecksumCRC32     *ObjectChecksum `json:",omitempty"`
+	ChecksumCRC32C    *ObjectChecksum `json:",omitempty"`
+	ChecksumSHA1      *ObjectChecksum `json:",omitempty"`
+	ChecksumSHA256    *ObjectChecksum `json:",omitempty"`
+	ChecksumCRC64NVME *ObjectChecksum `json:",omitempty"`
+	ChecksumMD5       *ObjectChecksum `json:",omitempty"`
 }
 
 // UploadPartError represents an error recorded in an

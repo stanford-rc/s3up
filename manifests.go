@@ -155,6 +155,7 @@ func (p *manifestGenerator) Write(obj *ObjectReporting) error {
 				obj.FullChecksums.ChecksumSHA1,
 				obj.FullChecksums.ChecksumCRC32C,
 				obj.FullChecksums.ChecksumCRC32,
+				obj.FullChecksums.ChecksumCRC64NVME,
 			} {
 				if c != nil {
 					val = c.Hex
@@ -167,6 +168,7 @@ func (p *manifestGenerator) Write(obj *ObjectReporting) error {
 				obj.ObjectAttributes.Checksum.ChecksumSHA1,
 				obj.ObjectAttributes.Checksum.ChecksumCRC32C,
 				obj.ObjectAttributes.Checksum.ChecksumCRC32,
+				obj.ObjectAttributes.Checksum.ChecksumCRC64NVME,
 			} {
 				if c != nil {
 					val = c.Base64

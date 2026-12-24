@@ -39,6 +39,9 @@ type S3UploadState struct {
 }
 
 func (p *S3UploadState) Errors() []error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	var err []error
 
 	if p.objError != nil {
@@ -106,6 +109,8 @@ func (p *S3UploadState) completeParts() (*s3.CompleteMultipartUploadInput, error
 			completedPart.ChecksumSHA1 = checksumBase64
 		case ChecksumAlgorithmSHA256:
 			completedPart.ChecksumSHA256 = checksumBase64
+		case ChecksumAlgorithmCRC64NVME:
+			completedPart.ChecksumCRC64NVME = checksumBase64
 		}
 
 		completedParts = append(completedParts, completedPart)
@@ -115,7 +120,11 @@ func (p *S3UploadState) completeParts() (*s3.CompleteMultipartUploadInput, error
 		return cmp.Compare(*a.PartNumber, *b.PartNumber)
 	})
 
-	for i := 1; i < len(completedParts); i++ {
+	if len(completedParts) == 0 {
+		return nil, fmt.Errorf("no parts were uploaded")
+	}
+
+	for i := 0; i < len(completedParts); i++ {
 		partID := *completedParts[i].PartNumber
 
 		if partID != int32(i+1) {
@@ -135,12 +144,16 @@ func (p *S3UploadState) completeParts() (*s3.CompleteMultipartUploadInput, error
 		}
 	}
 
-	return &s3.CompleteMultipartUploadInput{
+	in := &s3.CompleteMultipartUploadInput{
 		Bucket:   p.create.Bucket,
 		Key:      p.create.Key,
 		UploadId: p.createOutput.UploadId,
 		MultipartUpload: &types.CompletedMultipartUpload{
 			Parts: completedParts,
 		},
-	}, nil
+	}
+
+	p.hr.SetCompleteUploadChecksums(in)
+
+	return in, nil
 }
